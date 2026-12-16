@@ -9139,6 +9139,12 @@ bool srt::CUDT::processCtrlAckAck(const CPacket& ctrlpkt, const time_point& tsAr
                 return false;
             }
 
+            // An SRTLA receiver sends each ACK out on every link, so the sender
+            // answers it once per link. The first ACKACK consumed the record and
+            // gave the RTT of the fastest path, and the rest have nothing to add.
+            if (m_config.srtlaPatches)
+                return false;
+
             LOGC(inlog.Error,
                     log << CONID() << "ACK record not found, can't estimate RTT "
                     << "(ACK number: " << ack_journal << ", last ACK sent: " << m_iAckSeqNo
