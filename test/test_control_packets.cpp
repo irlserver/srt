@@ -1,5 +1,7 @@
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <string>
 #include <thread>
 
 #include "gtest/gtest.h"
@@ -26,6 +28,9 @@ namespace srt {
         void setRcvCurrSeqNo(int32_t v) { core->m_iRcvCurrSeqNo = v; }
         bool isBroken() const { return core->m_bBroken; }
         void storeAck(int32_t ackno, int32_t seq) { core->m_ACKWindow.store(ackno, seq); }
+        void setLastAckSent(int32_t ackno) { core->m_iAckSeqNo = ackno; }
+        void setSrtlaPatches(bool v) { core->m_config.srtlaPatches = v; }
+        int smoothedRTT() const { return core->m_iSRTT; }
         bool isFirstRTTReceived() const { return core->m_bIsFirstRTTReceived; }
         bool isPeerHealthy() const { return core->m_bPeerHealth; }
         sync::steady_clock::duration sendInterval() const { return core->m_tdSendInterval; }
@@ -38,6 +43,29 @@ namespace srt {
         bool hasCrypto() const { return core->m_pCryptoControl.get() != NULL; }
         void setClosing(bool v) { core->m_bClosing = v; }
     };
+}
+
+namespace {
+
+// Counts the log lines that contain `needle` while it lives.
+class LogCounter
+{
+    const std::string needle;
+    std::atomic<int>  hits;
+
+    static void handler(void* self, int, const char*, int, const char*, const char* message)
+    {
+        LogCounter* me = static_cast<LogCounter*>(self);
+        if (strstr(message, me->needle.c_str()))
+            ++me->hits;
+    }
+
+public:
+    explicit LogCounter(const char* text): needle(text), hits(0) { srt_setloghandler(this, &handler); }
+    ~LogCounter() { srt_setloghandler(NULL, NULL); }
+    int count() const { return hits; }
+};
+
 }
 
 class ControlPackets: public srt::Test
@@ -178,6 +206,59 @@ TEST_F(ControlPackets, AckAckAcceptsEmptyPayload)
 
     EXPECT_TRUE(cmock.processCtrl(pkt));
     EXPECT_TRUE(cmock.isFirstRTTReceived()) << "empty ACKACK must produce an RTT sample";
+}
+
+// An SRTLA receiver sends each ACK out on every link, so the sender answers it
+// once per link. The first ACKACK is the RTT sample; the others find no record
+// and must neither log nor move the RTT.
+TEST_F(ControlPackets, SrtlaDuplicateAckAckIsSilent)
+{
+    const int32_t ackno = 12345;
+    cmock.setSrtlaPatches(true);
+    cmock.storeAck(ackno, 1000);
+    cmock.setLastAckSent(ackno);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+    CPacket pkt;
+    pkt.pack(UMSG_ACKACK, &ackno);
+
+    LogCounter log("ACK record not found");
+    EXPECT_TRUE(cmock.processCtrl(pkt));
+    ASSERT_TRUE(cmock.isFirstRTTReceived());
+    const int rtt = cmock.smoothedRTT();
+
+    EXPECT_FALSE(cmock.processCtrl(pkt)) << "a duplicate is no RTT sample";
+    EXPECT_EQ(cmock.smoothedRTT(), rtt);
+    EXPECT_EQ(log.count(), 0);
+}
+
+// Without SRTLA nothing duplicates an ACKACK, so a missing record is reported.
+TEST_F(ControlPackets, DuplicateAckAckIsLoggedWithoutSrtla)
+{
+    const int32_t ackno = 12345;
+    cmock.storeAck(ackno, 1000);
+    cmock.setLastAckSent(ackno);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+
+    CPacket pkt;
+    pkt.pack(UMSG_ACKACK, &ackno);
+
+    LogCounter log("ACK record not found");
+    EXPECT_TRUE(cmock.processCtrl(pkt));
+    EXPECT_FALSE(cmock.processCtrl(pkt));
+    EXPECT_EQ(log.count(), 1);
+}
+
+// An empty queue is how a non-blocking accept loop ends, not an error.
+TEST_F(ControlPackets, NonBlockingAcceptOnEmptyQueueIsSilent)
+{
+    const bool no = false;
+    ASSERT_NE(srt_setsockflag(listener, SRTO_RCVSYN, &no, sizeof no), SRT_ERROR);
+
+    LogCounter log("no pending connection");
+    EXPECT_EQ(srt_accept(listener, NULL, 0), SRT_INVALID_SOCK);
+    EXPECT_EQ(srt_getlasterror(NULL), SRT_EASYNCRCV);
+    EXPECT_EQ(log.count(), 0);
 }
 
 TEST_F(ControlPackets, KeepaliveAcceptsEmptyPayload)

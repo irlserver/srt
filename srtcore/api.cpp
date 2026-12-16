@@ -1451,7 +1451,8 @@ SRTSOCKET srt::CUDTUnited::accept(const SRTSOCKET listen, sockaddr* pw_addr, int
         // non-blocking receiving, no connection available
         if (!ls->core().m_config.bSynRecving)
         {
-            LOGC(cnlog.Error, log << "srt_accept: no pending connection available at the moment");
+            // This is how every non-blocking accept loop ends, not an error.
+            HLOGC(cnlog.Debug, log << "srt_accept: no pending connection available at the moment");
             throw CUDTException(MJ_AGAIN, MN_RDAVAIL, 0);
         }
 
